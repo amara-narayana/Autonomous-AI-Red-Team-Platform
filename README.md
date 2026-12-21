@@ -3,12 +3,12 @@
 A Rust-based security assessment platform for systems that the operator owns or
 is explicitly authorized to assess.
 
-**Current status — Milestone 1:** authenticated Rust API, PostgreSQL
-persistence, workspace-scoped roles, target registration, scope approval, and
-an audit trail are implemented and tested. Scanner adapters (Nmap, ZAP), API
-assessment, finding validation, CVSS, AI analysis, Neo4j attack graph,
-reporting, and the new React dashboard are **not implemented yet**. See
-[`docs/ASSESSMENT.md`](docs/ASSESSMENT.md) for the gap analysis and roadmap.
+**Current status — Milestone 2:** authenticated Rust API, PostgreSQL persistence,
+workspace-scoped roles, target registration, scope approval, an audit trail, and a
+scope-gated Nmap discovery adapter are implemented and tested. ZAP/API assessment,
+finding validation, CVSS, AI analysis, Neo4j attack graph, reporting, and the new
+React dashboard are **not implemented yet**. See [`docs/ASSESSMENT.md`](docs/ASSESSMENT.md)
+for the gap analysis and roadmap.
 
 > The original Python/FastAPI + React prototype remains in `backend/` and
 > `frontend/` for reference only. It is not used by the Rust backend. Do not

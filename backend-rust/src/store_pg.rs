@@ -16,7 +16,11 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::StoreError;
-use crate::models::{AuditRecord, AuthzStatus, Role, TargetRecord, UserRecord, WorkspaceRecord};
+use crate::models::{
+    AuditRecord, AuthzStatus, Role, ScanJobRecord, ScanProfile, ScanStatus, TargetRecord,
+    UserRecord, WorkspaceRecord,
+};
+
 use crate::scope::TargetKind;
 use crate::store::Store;
 
@@ -119,9 +123,32 @@ fn map_target(row: &sqlx::postgres::PgRow) -> TargetRecord {
     }
 }
 
+fn map_scan(row: &sqlx::postgres::PgRow) -> ScanJobRecord {
+    let profile_str: String = row.get("profile");
+    let status_str: String = row.get("status");
+    ScanJobRecord {
+        id: row.get("id"),
+        workspace_id: row.get("workspace_id"),
+        target_id: row.get("target_id"),
+        owner_id: row.get("owner_id"),
+        profile: ScanProfile::parse(&profile_str).unwrap_or(ScanProfile::Discovery),
+        ports: row.get("ports"),
+        rate_limit: i64::from(row.get::<i32, _>("rate_limit")),
+        timeout_secs: i64::from(row.get::<i32, _>("timeout_secs")),
+        status: ScanStatus::parse(&status_str).unwrap_or(ScanStatus::Failed),
+        error: row.get("error"),
+        result_json: row.get("result_json"),
+        raw_evidence: row.get("raw_evidence"),
+        created_at: row.get("created_at"),
+        started_at: row.get("started_at"),
+        finished_at: row.get("finished_at"),
+    }
+}
+
 const USER_COLS: &str =
     "id, workspace_id, email, username, password_hash, role, is_active, created_at";
 const TARGET_COLS: &str = "id, workspace_id, owner_id, name, kind, value, description, authz_status, approved_by, approved_at, expires_at, exclusions, created_at, updated_at";
+const SCAN_COLS: &str = "id, workspace_id, target_id, owner_id, profile, ports, rate_limit, timeout_secs, status, error, result_json, raw_evidence, created_at, started_at, finished_at";
 
 #[async_trait]
 impl Store for PgStore {
@@ -335,5 +362,114 @@ impl Store for PgStore {
                 created_at: row.get("created_at"),
             })
             .collect())
+    }
+
+    async fn create_scan(&self, job: ScanJobRecord) -> Result<ScanJobRecord, StoreError> {
+        sqlx::query(
+            "INSERT INTO scan_jobs (id, workspace_id, target_id, owner_id, profile, ports, rate_limit, \
+             timeout_secs, status, error, result_json, raw_evidence, created_at, started_at, finished_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+        )
+        .bind(job.id)
+        .bind(job.workspace_id)
+        .bind(job.target_id)
+        .bind(job.owner_id)
+        .bind(job.profile.as_str())
+        .bind(&job.ports)
+        .bind(job.rate_limit as i32)
+        .bind(job.timeout_secs as i32)
+        .bind(job.status.as_str())
+        .bind(&job.error)
+        .bind(&job.result_json)
+        .bind(&job.raw_evidence)
+        .bind(job.created_at)
+        .bind(job.started_at)
+        .bind(job.finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        Ok(job)
+    }
+
+    async fn scan_by_id(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<ScanJobRecord>, StoreError> {
+        let row = sqlx::query(&format!(
+            "SELECT {SCAN_COLS} FROM scan_jobs WHERE id = $1 AND workspace_id = $2"
+        ))
+        .bind(id)
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        Ok(row.as_ref().map(map_scan))
+    }
+
+    async fn list_scans(
+        &self,
+        workspace_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ScanJobRecord>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {SCAN_COLS} FROM scan_jobs WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3"
+        ))
+        .bind(workspace_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        Ok(rows.iter().map(map_scan).collect())
+    }
+
+    async fn update_scan(&self, job: &ScanJobRecord) -> Result<ScanJobRecord, StoreError> {
+        let result = sqlx::query(
+            "UPDATE scan_jobs SET status=$3, error=$4, result_json=$5, raw_evidence=$6, \
+             started_at=$7, finished_at=$8 WHERE id=$1 AND workspace_id=$2",
+        )
+        .bind(job.id)
+        .bind(job.workspace_id)
+        .bind(job.status.as_str())
+        .bind(&job.error)
+        .bind(&job.result_json)
+        .bind(&job.raw_evidence)
+        .bind(job.started_at)
+        .bind(job.finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::Conflict(
+                "scan job not found in workspace".to_string(),
+            ));
+        }
+        Ok(job.clone())
+    }
+
+    async fn update_scan_if_status(
+        &self,
+        job: &ScanJobRecord,
+        expected: ScanStatus,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE scan_jobs SET status=$4, error=$5, result_json=$6, raw_evidence=$7, \
+             started_at=$8, finished_at=$9 WHERE id=$1 AND workspace_id=$2 AND status=$3",
+        )
+        .bind(job.id)
+        .bind(job.workspace_id)
+        .bind(expected.as_str())
+        .bind(job.status.as_str())
+        .bind(&job.error)
+        .bind(&job.result_json)
+        .bind(&job.raw_evidence)
+        .bind(job.started_at)
+        .bind(job.finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        Ok(result.rows_affected() > 0)
     }
 }

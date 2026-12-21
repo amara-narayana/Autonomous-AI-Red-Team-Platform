@@ -18,7 +18,9 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::StoreError;
-use crate::models::{AuditRecord, TargetRecord, UserRecord, WorkspaceRecord};
+use crate::models::{
+    AuditRecord, ScanJobRecord, ScanStatus, TargetRecord, UserRecord, WorkspaceRecord,
+};
 
 #[async_trait]
 pub trait Store: Send + Sync {
@@ -58,6 +60,27 @@ pub trait Store: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<AuditRecord>, StoreError>;
+
+    async fn create_scan(&self, job: ScanJobRecord) -> Result<ScanJobRecord, StoreError>;
+    async fn scan_by_id(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<ScanJobRecord>, StoreError>;
+    async fn list_scans(
+        &self,
+        workspace_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ScanJobRecord>, StoreError>;
+    async fn update_scan(&self, job: &ScanJobRecord) -> Result<ScanJobRecord, StoreError>;
+    /// Compare-and-set update: writes `job` only if the stored job in the
+    /// workspace currently has status `expected`. Returns whether it wrote.
+    async fn update_scan_if_status(
+        &self,
+        job: &ScanJobRecord,
+        expected: ScanStatus,
+    ) -> Result<bool, StoreError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +93,7 @@ struct MemState {
     users: HashMap<Uuid, UserRecord>,
     targets: HashMap<Uuid, TargetRecord>,
     audit: Vec<AuditRecord>,
+    scans: HashMap<Uuid, ScanJobRecord>,
 }
 
 pub struct MemoryStore {
@@ -251,6 +275,79 @@ impl Store for MemoryStore {
             .skip(offset.max(0) as usize)
             .take(limit.max(0) as usize)
             .collect())
+    }
+
+    async fn create_scan(&self, job: ScanJobRecord) -> Result<ScanJobRecord, StoreError> {
+        let mut st = self.state.write().await;
+        st.scans.insert(job.id, job.clone());
+        Ok(job)
+    }
+
+    async fn scan_by_id(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<ScanJobRecord>, StoreError> {
+        Ok(self
+            .state
+            .read()
+            .await
+            .scans
+            .get(&id)
+            .filter(|j| j.workspace_id == workspace_id)
+            .cloned())
+    }
+
+    async fn list_scans(
+        &self,
+        workspace_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ScanJobRecord>, StoreError> {
+        let st = self.state.read().await;
+        let mut items: Vec<ScanJobRecord> = st
+            .scans
+            .values()
+            .filter(|j| j.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(items
+            .into_iter()
+            .skip(offset.max(0) as usize)
+            .take(limit.max(0) as usize)
+            .collect())
+    }
+
+    async fn update_scan(&self, job: &ScanJobRecord) -> Result<ScanJobRecord, StoreError> {
+        let mut st = self.state.write().await;
+        let existing = st
+            .scans
+            .get_mut(&job.id)
+            .filter(|j| j.workspace_id == job.workspace_id)
+            .ok_or_else(|| StoreError::Conflict("scan job not found in workspace".to_string()))?;
+        *existing = job.clone();
+        Ok(job.clone())
+    }
+
+    async fn update_scan_if_status(
+        &self,
+        job: &ScanJobRecord,
+        expected: ScanStatus,
+    ) -> Result<bool, StoreError> {
+        let mut st = self.state.write().await;
+        let Some(existing) = st
+            .scans
+            .get_mut(&job.id)
+            .filter(|j| j.workspace_id == job.workspace_id)
+        else {
+            return Ok(false);
+        };
+        if existing.status != expected {
+            return Ok(false);
+        }
+        *existing = job.clone();
+        Ok(true)
     }
 }
 

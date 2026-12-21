@@ -57,6 +57,10 @@ pub struct Config {
     pub allow_open_registration: bool,
     pub cors_origins: Vec<String>,
     pub migrate_on_boot: bool,
+    /// Path to the Nmap executable. Never a shell command.
+    pub nmap_path: String,
+    /// Maximum number of scans that may run at the same time.
+    pub max_concurrent_scans: usize,
 }
 
 impl fmt::Debug for Config {
@@ -74,6 +78,8 @@ impl fmt::Debug for Config {
             .field("allow_open_registration", &self.allow_open_registration)
             .field("cors_origins", &self.cors_origins)
             .field("migrate_on_boot", &self.migrate_on_boot)
+            .field("nmap_path", &self.nmap_path)
+            .field("max_concurrent_scans", &self.max_concurrent_scans)
             .finish()
     }
 }
@@ -200,6 +206,21 @@ impl Config {
             return Err("CORS_ORIGINS must list explicit origins; '*' is forbidden".to_string());
         }
 
+        let nmap_path = env_or("NMAP_PATH", "/usr/bin/nmap");
+        if !std::path::Path::new(&nmap_path).is_absolute()
+            || nmap_path.chars().any(|c| c.is_control() || c == '\0')
+        {
+            return Err(
+                "NMAP_PATH must be an absolute path without control characters".to_string(),
+            );
+        }
+        let max_concurrent_scans: usize = env_or("MAX_CONCURRENT_SCANS", "1")
+            .parse()
+            .map_err(|_| "MAX_CONCURRENT_SCANS must be an integer".to_string())?;
+        if !(1..=4).contains(&max_concurrent_scans) {
+            return Err("MAX_CONCURRENT_SCANS must be between 1 and 4".to_string());
+        }
+
         Ok(Config {
             app_env,
             bind_addr,
@@ -210,6 +231,8 @@ impl Config {
             allow_open_registration,
             cors_origins,
             migrate_on_boot: parse_bool("MIGRATE_ON_BOOT", true)?,
+            nmap_path,
+            max_concurrent_scans,
         })
     }
 
@@ -225,6 +248,8 @@ impl Config {
             allow_open_registration: true,
             cors_origins: vec!["http://localhost:5173".to_string()],
             migrate_on_boot: false,
+            nmap_path: "/usr/bin/nmap".to_string(),
+            max_concurrent_scans: 1,
         }
     }
 

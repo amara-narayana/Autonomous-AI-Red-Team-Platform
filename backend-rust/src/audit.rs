@@ -20,6 +20,11 @@ pub const ACTION_TARGET_SCOPE_CHANGED: &str = "target.scope_changed_reset_pendin
 pub const ACTION_TARGET_APPROVED: &str = "target.scope_approved";
 pub const ACTION_TARGET_REJECTED: &str = "target.scope_rejected";
 pub const ACTION_TARGET_DELETED: &str = "target.deleted";
+pub const ACTION_SCAN_QUEUED: &str = "scan.queued";
+pub const ACTION_SCAN_STARTED: &str = "scan.started";
+pub const ACTION_SCAN_COMPLETED: &str = "scan.completed";
+pub const ACTION_SCAN_FAILED: &str = "scan.failed";
+pub const ACTION_SCAN_CANCELLED: &str = "scan.cancelled";
 
 pub async fn record(
     state: &AppState,

@@ -19,15 +19,19 @@ use crate::auth::{
 };
 use crate::error::AppError;
 use crate::models::{
-    AuditResponse, AuthzStatus, Role, TargetRecord, TargetResponse, UserRecord, UserResponse,
+    AuditResponse, AuthzStatus, Role, ScanEvidenceResponse, ScanJobRecord, ScanJobResponse,
+    ScanProfile, ScanStatus, TargetRecord, TargetResponse, UserRecord, UserResponse,
     WorkspaceRecord,
 };
+use crate::nmap;
+use crate::scan_runner::spawn_scan;
 use crate::scope::{
     evaluate_scannability, normalize_exclusions, normalize_target_value, ScopeEvaluation,
     TargetKind,
 };
 use crate::store::now;
 use crate::AppState;
+use tokio::sync::watch;
 
 // ---------------------------------------------------------------------------
 // DTOs
@@ -106,6 +110,20 @@ pub struct UpdateTargetRequest {
 #[serde(deny_unknown_fields)]
 pub struct ApproveScopeRequest {
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateScanRequest {
+    pub target_id: Uuid,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub ports: Option<String>,
+    #[serde(default)]
+    pub rate_limit: Option<i64>,
+    #[serde(default)]
+    pub timeout_secs: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -651,6 +669,223 @@ pub async fn delete_target(
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Scans (Milestone 2: scope-gated Nmap discovery)
+// ---------------------------------------------------------------------------
+
+async fn get_scan_or_404(
+    state: &AppState,
+    workspace_id: Uuid,
+    id: Uuid,
+) -> Result<ScanJobRecord, AppError> {
+    state
+        .store
+        .scan_by_id(workspace_id, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("scan job not found".to_string()))
+}
+
+pub async fn create_scan(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<CreateScanRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.role.can_manage_targets() {
+        return Err(AppError::Forbidden(
+            "viewers may not start scans".to_string(),
+        ));
+    }
+    let target = get_target_or_404(&state, user.workspace_id, req.target_id).await?;
+    let evaluation = evaluate_scannability(&target, now());
+    if !evaluation.scannable {
+        return Err(AppError::Conflict(format!(
+            "target is not scannable: {}",
+            evaluation.reasons.join(", ")
+        )));
+    }
+    let profile = match req.profile.as_deref() {
+        None => ScanProfile::Discovery,
+        Some(raw) => ScanProfile::parse(raw)
+            .ok_or_else(|| validation("profile must be discovery or service"))?,
+    };
+    let ports = nmap::parse_ports(req.ports.as_deref().unwrap_or(nmap::DEFAULT_PORTS))
+        .map_err(validation)?;
+    let rate_limit = req.rate_limit.unwrap_or(100);
+    if !(1..=nmap::MAX_RATE_LIMIT).contains(&rate_limit) {
+        return Err(validation(format!(
+            "rate_limit must be between 1 and {}",
+            nmap::MAX_RATE_LIMIT
+        )));
+    }
+    let timeout_secs = req.timeout_secs.unwrap_or(120);
+    if !(nmap::MIN_TIMEOUT_SECS..=nmap::MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(validation(format!(
+            "timeout_secs must be between {} and {}",
+            nmap::MIN_TIMEOUT_SECS,
+            nmap::MAX_TIMEOUT_SECS
+        )));
+    }
+    let job = ScanJobRecord {
+        id: Uuid::new_v4(),
+        workspace_id: user.workspace_id,
+        target_id: target.id,
+        owner_id: user.id,
+        profile,
+        ports: ports.clone(),
+        rate_limit,
+        timeout_secs,
+        status: ScanStatus::Queued,
+        error: None,
+        result_json: None,
+        raw_evidence: None,
+        created_at: now(),
+        started_at: None,
+        finished_at: None,
+    };
+    let created = state.store.create_scan(job).await?;
+    audit::record(
+        &state,
+        user.workspace_id,
+        Some(user.id),
+        audit::ACTION_SCAN_QUEUED,
+        Some(target.id),
+        serde_json::json!({
+            "scan_id": created.id,
+            "profile": created.profile.as_str(),
+            "rate_limit": created.rate_limit,
+            "timeout_secs": created.timeout_secs,
+        }),
+    )
+    .await;
+
+    let (tx, rx) = watch::channel(false);
+    {
+        let mut map = state
+            .scan_cancels
+            .lock()
+            .expect("scan cancel map mutex poisoned");
+        map.insert(created.id, tx);
+    }
+    spawn_scan(state.clone(), user.workspace_id, created.id, rx);
+    Ok((StatusCode::ACCEPTED, Json(ScanJobResponse::from(&created))))
+}
+
+pub async fn list_scans(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(pagination): Query<PaginationQuery>,
+) -> Result<Json<Vec<ScanJobResponse>>, AppError> {
+    let (limit, offset) = pagination.validated()?;
+    let jobs = state
+        .store
+        .list_scans(user.workspace_id, limit, offset)
+        .await?;
+    Ok(Json(jobs.iter().map(ScanJobResponse::from).collect()))
+}
+
+pub async fn get_scan(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ScanJobResponse>, AppError> {
+    let job = get_scan_or_404(&state, user.workspace_id, id).await?;
+    Ok(Json(ScanJobResponse::from(&job)))
+}
+
+pub async fn cancel_scan(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ScanJobResponse>, AppError> {
+    let mut job = get_scan_or_404(&state, user.workspace_id, id).await?;
+    if user.id != job.owner_id && !user.role.can_approve_scope() {
+        return Err(AppError::Forbidden(
+            "only the scan owner, an administrator, or a security lead may cancel a scan"
+                .to_string(),
+        ));
+    }
+    let previous = job.status;
+    match previous {
+        ScanStatus::Queued => {
+            job.status = ScanStatus::Cancelled;
+            job.finished_at = Some(now());
+            // Only cancel if the job is still queued. If the runner moved it
+            // to running first, fall through to the running path below.
+            if state
+                .store
+                .update_scan_if_status(&job, ScanStatus::Queued)
+                .await?
+            {
+                if let Ok(map) = state.scan_cancels.lock() {
+                    if let Some(tx) = map.get(&id) {
+                        let _ = tx.send(true);
+                    }
+                }
+                audit::record(
+                    &state,
+                    user.workspace_id,
+                    Some(user.id),
+                    audit::ACTION_SCAN_CANCELLED,
+                    Some(job.target_id),
+                    serde_json::json!({ "scan_id": id, "status_before": previous.as_str() }),
+                )
+                .await;
+                return Ok(Json(ScanJobResponse::from(&job)));
+            }
+            let current = get_scan_or_404(&state, user.workspace_id, id).await?;
+            if current.status != ScanStatus::Running {
+                return Err(AppError::Conflict(
+                    "scan is not active and cannot be cancelled".to_string(),
+                ));
+            }
+            job = current;
+        }
+        ScanStatus::Running => {}
+        _ => {
+            return Err(AppError::Conflict(
+                "scan is not active and cannot be cancelled".to_string(),
+            ));
+        }
+    }
+
+    // Running job: signal the runner to kill the child process. The runner
+    // records the final cancelled status.
+    if let Ok(map) = state.scan_cancels.lock() {
+        if let Some(tx) = map.get(&id) {
+            let _ = tx.send(true);
+        }
+    }
+    audit::record(
+        &state,
+        user.workspace_id,
+        Some(user.id),
+        audit::ACTION_SCAN_CANCELLED,
+        Some(job.target_id),
+        serde_json::json!({ "scan_id": id, "status_before": previous.as_str() }),
+    )
+    .await;
+    // Return the current record and let the client poll for the final status.
+    Ok(Json(ScanJobResponse::from(&job)))
+}
+
+pub async fn scan_evidence(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ScanEvidenceResponse>, AppError> {
+    let job = get_scan_or_404(&state, user.workspace_id, id).await?;
+    let raw_xml = job
+        .raw_evidence
+        .ok_or_else(|| AppError::NotFound("no evidence recorded for this scan".to_string()))?;
+    Ok(Json(ScanEvidenceResponse {
+        scan_id: job.id,
+        target_id: job.target_id,
+        status: job.status,
+        bytes: raw_xml.len(),
+        raw_xml,
+    }))
 }
 
 // ---------------------------------------------------------------------------

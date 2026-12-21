@@ -148,6 +148,97 @@ pub struct AuditRecord {
 }
 
 // ---------------------------------------------------------------------------
+// Scan jobs (Milestone 2: Nmap discovery adapter)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+impl ScanStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScanStatus::Queued => "queued",
+            ScanStatus::Running => "running",
+            ScanStatus::Completed => "completed",
+            ScanStatus::Failed => "failed",
+            ScanStatus::Cancelled => "cancelled",
+            ScanStatus::TimedOut => "timed_out",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ScanStatus> {
+        match s {
+            "queued" => Some(ScanStatus::Queued),
+            "running" => Some(ScanStatus::Running),
+            "completed" => Some(ScanStatus::Completed),
+            "failed" => Some(ScanStatus::Failed),
+            "cancelled" => Some(ScanStatus::Cancelled),
+            "timed_out" => Some(ScanStatus::TimedOut),
+            _ => None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self, ScanStatus::Queued | ScanStatus::Running)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanProfile {
+    /// TCP connect scan of explicit ports. No NSE scripts, no version probes.
+    Discovery,
+    /// Same as discovery plus light service version detection.
+    Service,
+}
+
+impl ScanProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScanProfile::Discovery => "discovery",
+            ScanProfile::Service => "service",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ScanProfile> {
+        match s {
+            "discovery" => Some(ScanProfile::Discovery),
+            "service" => Some(ScanProfile::Service),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanJobRecord {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub target_id: Uuid,
+    pub owner_id: Uuid,
+    pub profile: ScanProfile,
+    pub ports: String,
+    pub rate_limit: i64,
+    pub timeout_secs: i64,
+    pub status: ScanStatus,
+    pub error: Option<String>,
+    /// Parsed Nmap result as canonical JSON (never fabricated).
+    pub result_json: Option<String>,
+    /// Bounded raw XML evidence, kept out of list/detail responses.
+    pub raw_evidence: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+// ---------------------------------------------------------------------------
 // API response DTOs (no password_hash, ever)
 // ---------------------------------------------------------------------------
 
@@ -239,4 +330,55 @@ impl From<&AuditRecord> for AuditResponse {
             created_at: a.created_at,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScanJobResponse {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub target_id: Uuid,
+    pub owner_id: Uuid,
+    pub profile: ScanProfile,
+    pub ports: String,
+    pub rate_limit: i64,
+    pub timeout_secs: i64,
+    pub status: ScanStatus,
+    pub error: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl From<&ScanJobRecord> for ScanJobResponse {
+    fn from(j: &ScanJobRecord) -> Self {
+        ScanJobResponse {
+            id: j.id,
+            workspace_id: j.workspace_id,
+            target_id: j.target_id,
+            owner_id: j.owner_id,
+            profile: j.profile,
+            ports: j.ports.clone(),
+            rate_limit: j.rate_limit,
+            timeout_secs: j.timeout_secs,
+            status: j.status,
+            error: j.error.clone(),
+            result: j
+                .result_json
+                .as_ref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            created_at: j.created_at,
+            started_at: j.started_at,
+            finished_at: j.finished_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScanEvidenceResponse {
+    pub scan_id: Uuid,
+    pub target_id: Uuid,
+    pub status: ScanStatus,
+    pub raw_xml: String,
+    pub bytes: usize,
 }

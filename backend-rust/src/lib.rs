@@ -12,15 +12,20 @@ pub mod config;
 pub mod error;
 pub mod handlers;
 pub mod models;
+pub mod nmap;
+pub mod scan_runner;
 pub mod scope;
 pub mod store;
 pub mod store_pg;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use tokio::sync::{watch, Semaphore};
 use tower_http::cors::CorsLayer;
+use uuid::Uuid;
 
 use crate::auth::{LoginGuard, TokenService};
 use crate::config::Config;
@@ -32,6 +37,10 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub token_service: Arc<TokenService>,
     pub login_guard: Arc<LoginGuard>,
+    /// Bounds concurrent Nmap processes (default 1 for the small VM).
+    pub scan_semaphore: Arc<Semaphore>,
+    /// Cancellation senders for active scans, keyed by job id.
+    pub scan_cancels: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
 }
 
 impl AppState {
@@ -40,11 +49,14 @@ impl AppState {
             config.jwt_secret.expose(),
             config.token_ttl_minutes,
         ));
+        let max_concurrent = config.max_concurrent_scans.max(1);
         AppState {
             store,
             config: Arc::new(config),
             token_service,
             login_guard: Arc::new(LoginGuard::new()),
+            scan_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            scan_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -77,6 +89,13 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::approve_scope),
         )
         .route("/api/v1/targets/{id}/reject", post(handlers::reject_scope))
+        .route(
+            "/api/v1/scans",
+            get(handlers::list_scans).post(handlers::create_scan),
+        )
+        .route("/api/v1/scans/{id}", get(handlers::get_scan))
+        .route("/api/v1/scans/{id}/cancel", post(handlers::cancel_scan))
+        .route("/api/v1/scans/{id}/evidence", get(handlers::scan_evidence))
         .route("/api/v1/audit", get(handlers::list_audit));
 
     if !state.config.cors_origins.is_empty() {

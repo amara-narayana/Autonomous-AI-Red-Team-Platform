@@ -13,7 +13,7 @@ rust-version = "1.75"
 [dependencies]
 # HTTP / async runtime
 axum = { version = "0.8", features = ["json", "http1", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util", "process"] }
 tower-http = { version = "0.6", features = ["cors"] }
 
 # Serialisation / validation helpers (domain validation lives in src/scope.rs)
@@ -36,6 +36,7 @@ base64 = "0.22"
 uuid = { version = "1", features = ["serde", "v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 ipnet = "2"
+roxmltree = "0.20"
 
 # CLI, errors, logging
 clap = { version = "4", features = ["derive", "cargo"] }

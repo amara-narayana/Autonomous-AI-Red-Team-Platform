@@ -157,3 +157,61 @@ Recorded actions: `auth.register`, `auth.login_success`, `auth.login_failure`
 `target.scope_approved`, `target.scope_rejected`, `target.deleted`.
 
 Audit details exclude passwords, tokens, and raw target values.
+
+## Scans (Milestone 2)
+
+Scope-gated Nmap discovery. Every create call re-evaluates scannability at
+queue time and again immediately before the process starts. Unapproved,
+expired, rejected, excluded, or changed targets are refused with `409`.
+
+### `POST /api/v1/scans`
+
+Roles: `admin`, `security_lead`, `analyst`; `viewer` gets `403`.
+
+Request:
+
+```json
+{
+  "target_id": "00000000-0000-0000-0000-000000000000",
+  "profile": "discovery",
+  "ports": "80,443,8080",
+  "rate_limit": 100,
+  "timeout_secs": 120
+}
+```
+
+`profile` is `discovery` (TCP connect scan, explicit ports only) or
+`service` (`discovery` plus light version detection). `ports` defaults to
+`80,443`; only explicit ports are accepted (no `--top-ports`). `rate_limit`
+is 1–1000 (default 100). `timeout_secs` is 5–600 (default 120).
+
+Returns `202` with a scan job object (`status: "queued"`).
+
+### `GET /api/v1/scans`
+
+Any authenticated user. Returns workspace scan jobs newest first. Each job
+has `id`, `target_id`, `profile`, `ports`, `rate_limit`, `timeout_secs`,
+`status`, `error`, `result`, `created_at`, `started_at`, `finished_at`.
+Raw XML evidence is not included here.
+
+### `GET /api/v1/scans/{id}`
+
+Any authenticated user in the workspace. Returns one job.
+
+### `POST /api/v1/scans/{id}/cancel`
+
+Scan owner, `admin`, or `security_lead`. Cancels a queued or running scan and
+returns the job. A second cancel on a finished scan returns `409`.
+
+### `GET /api/v1/scans/{id}/evidence`
+
+Any authenticated user in the workspace. Returns the bounded raw Nmap XML:
+
+```json
+{ "scan_id": "...", "target_id": "...", "status": "completed", "raw_xml": "...", "bytes": 1234 }
+```
+
+Returns `404` when no evidence was recorded.
+
+Recorded audit actions: `scan.queued`, `scan.started`, `scan.completed`,
+`scan.failed`, `scan.cancelled`.
