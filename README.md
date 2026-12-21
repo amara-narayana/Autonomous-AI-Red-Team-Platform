@@ -1,197 +1,155 @@
-# Autonomous AI Red Team Platform for Continuous Security Testing
+# Autonomous AI Red Team Platform
 
-## Short Description
+A Rust-based security assessment platform for systems that the operator owns or
+is explicitly authorized to assess.
 
-Autonomous AI Red Team Platform is a cybersecurity testing system designed to simulate real-world attack scenarios against web applications, APIs, and infrastructure. The platform automates reconnaissance, vulnerability scanning, and attack path analysis to help security teams identify weaknesses before they are exploited.
+**Current status — Milestone 1:** authenticated Rust API, PostgreSQL
+persistence, workspace-scoped roles, target registration, scope approval, and
+an audit trail are implemented and tested. Scanner adapters (Nmap, ZAP), API
+assessment, finding validation, CVSS, AI analysis, Neo4j attack graph,
+reporting, and the new React dashboard are **not implemented yet**. See
+[`docs/ASSESSMENT.md`](docs/ASSESSMENT.md) for the gap analysis and roadmap.
 
-This project was developed as a college project with a focus on building a production-style architecture using modern backend, frontend, and security tools.
+> The original Python/FastAPI + React prototype remains in `backend/` and
+> `frontend/` for reference only. It is not used by the Rust backend. Do not
+> run the two together expecting them to interoperate.
 
----
+## What works now
 
-## Project Motivation
+- **Authentication:** Argon2id password hashing, HS256 bearer tokens (30 min
+  default), login lockout, `deny_unknown_fields` request DTOs.
+- **Authorization:** roles `admin`, `security_lead`, `analyst`, `viewer`;
+  workspace isolation on every target and audit query; owner/admin/lead checks
+  for target changes; separation of duties on scope approval.
+- **Targets and scope:** domain, IP, CIDR, and URL targets; canonical
+  validation; exclusions; pending → approved/rejected workflow; scope preview
+  with machine-readable block reasons; approval expires; changing scope resets
+  approval to pending.
+- **Audit:** register, login success/failure, user provisioning, target
+  create/update/delete, scope approval/rejection, and scope reset.
+- **Storage:** PostgreSQL through SQLx migrations (default when `DATABASE_URL`
+  is set); an in-memory store exists only for tests and explicit local
+  development.
+- **No scan endpoints exist yet.** Scope enforcement is proven before any
+  scanner adapter is added.
 
-Many organizations perform penetration testing only once or twice a year. However, modern applications change frequently, introducing new vulnerabilities over time.
+## Quick start
 
-The goal of this project is to build a system that can continuously simulate attacker behavior and help identify security issues earlier in the development lifecycle.
+Requirements: stable Rust (≥ 1.75), PostgreSQL 18 optional for persistence,
+and no Docker.
 
-The platform combines traditional security tools with automation and AI-assisted analysis to provide:
+```sh
+cd backend-rust
+export DATABASE_URL='postgres://USER:PASSWORD@127.0.0.1:5432/redteam'
+export STORE=postgres
+export APP_ENV=dev
+export JWT_SECRET="$(openssl rand -hex 32)"
+export BIND_ADDR=127.0.0.1:8080
 
-- continuous reconnaissance
-- automated vulnerability scanning
-- attack path visualization
-- structured security reports
-
----
-
-## System Architecture Overview
-
-The system is built using a modular architecture with the following components:
-
-### Backend (FastAPI)
-- RESTful API for managing scans, targets, and reports
-- Task queue integration with Celery and Redis
-- Authentication and authorization with JWT
-- WebSocket support for real-time scan updates
-
-### Frontend (React + TypeScript)
-- Dashboard for monitoring scan progress
-- Target management interface
-- Vulnerability report visualization
-- Attack path graph display
-
-### Security Scanners
-- Nmap integration for network reconnaissance
-- Nikto for web vulnerability scanning
-- SQLMap for SQL injection testing
-- Custom Python scanners for specific vulnerabilities
-
-### Database (PostgreSQL)
-- Target storage and management
-- Scan results and vulnerability records
-- User accounts and audit logs
-
-### Infrastructure (Docker)
-- Containerized services for easy deployment
-- Docker Compose for local development
-- Production-ready configuration
-
----
-
-## Project Structure
-
-```
-/workspace
-├── backend/                 # FastAPI backend application
-│   ├── app/
-│   │   ├── main.py         # Application entry point
-│   │   ├── api/            # API routes
-│   │   ├── models/         # SQLAlchemy models
-│   │   ├── schemas/        # Pydantic schemas
-│   │   ├── core/           # Configuration and security
-│   │   └── tasks/          # Celery tasks
-│   ├── requirements.txt
-│   └── Dockerfile
-├── frontend/               # React frontend application
-│   ├── src/
-│   │   ├── App.tsx
-│   │   ├── components/
-│   │   ├── pages/
-│   │   └── services/
-│   ├── package.json
-│   └── Dockerfile
-├── scanners/              # Security scanner modules
-│   ├── nmap_scanner.py
-│   ├── nikto_scanner.py
-│   └── base_scanner.py
-├── database/              # Database initialization scripts
-│   └── init.sql
-├── docker/                # Docker configuration
-│   └── docker-compose.yml
-└── README.md
+cargo run -- migrate       # apply SQLx migrations
+cargo run -- serve         # start the API (same as `cargo run`)
 ```
 
----
+Development without PostgreSQL:
 
-## Features
-
-### Reconnaissance Module
-- Automated subdomain enumeration
-- Port scanning and service detection
-- Technology stack fingerprinting
-- Directory and file discovery
-
-### Vulnerability Scanning
-- OWASP Top 10 vulnerability detection
-- SQL injection testing
-- XSS vulnerability scanning
-- Misconfiguration detection
-- Outdated software identification
-
-### Attack Path Analysis
-- Visualization of potential attack vectors
-- Risk scoring and prioritization
-- Exploitability assessment
-- Remediation recommendations
-
-### Reporting
-- PDF and HTML report generation
-- Executive summary generation
-- Technical details for developers
-- Compliance mapping (OWASP, CWE)
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- Docker and Docker Compose
-- Python 3.10+
-- Node.js 18+
-
-### Quick Start
-
-1. Clone the repository:
-```bash
-git clone <repository-url>
-cd autonomous-red-team
+```sh
+STORE=memory APP_ENV=dev JWT_SECRET="$(openssl rand -hex 32)" cargo run
 ```
 
-2. Start all services with Docker Compose:
-```bash
-docker-compose up -d
+The in-memory store loses all data on restart and is refused in `prod`.
+
+Check the effective configuration without secrets:
+
+```sh
+cargo run -- check-config
 ```
 
-3. Access the application:
-- Frontend: http://localhost:3000
-- Backend API: http://localhost:8000
-- API Documentation: http://localhost:8000/docs
+## First-use flow
 
-### Development Setup
+The first registration creates a workspace and an `admin` user. After that,
+public registration is closed by default (`ALLOW_OPEN_REGISTRATION=false`);
+an admin provisions `security_lead`, `analyst`, and `viewer` users.
 
-#### Backend
-```bash
-cd backend
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload
+```sh
+# 1. Bootstrap admin
+curl -sS -X POST http://127.0.0.1:8080/api/v1/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"alice@lab.example.com","username":"alice",
+       "password":"Str0ng-and-unique-pw-42","workspace_name":"Lab One"}'
+
+# 2. Login
+TOKEN=$(curl -sS -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"identifier":"alice","password":"Str0ng-and-unique-pw-42"}' \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+
+# 3. Register a target (starts pending, not scannable)
+curl -sS -X POST http://127.0.0.1:8080/api/v1/targets \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"Lab Web","kind":"domain","value":"example.com"}'
 ```
 
-#### Frontend
-```bash
-cd frontend
-npm install
-npm run dev
+## Verification
+
+```sh
+cd backend-rust
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
 ```
 
----
+Last verified on the Kali VM: 17 tests passed (11 unit + 6 HTTP integration).
+The PostgreSQL path was also verified live against a temporary user-owned
+PostgreSQL 18 instance; see [`docs/TESTING.md`](docs/TESTING.md).
 
-## Security Considerations
+## Repository layout
 
-**IMPORTANT**: This tool is designed for authorized security testing only. Always ensure you have proper permission before scanning any target.
+```
+backend-rust/        Rust backend (implemented, Milestone 1)
+  migrations/        SQLx PostgreSQL DDL
+  src/               config, error, models, auth, scope, store, store_pg,
+                     audit, handlers
+  tests/api.rs       HTTP integration tests
+docs/                assessment, architecture, API, security, scope, testing
+backend/             legacy Python/FastAPI prototype (reference only)
+frontend/            legacy React prototype (reference only)
+```
 
-- Only scan systems you own or have explicit permission to test
-- Use isolated test environments for development
-- Implement rate limiting to avoid denial of service
-- Store sensitive data securely with encryption
+## Security model
 
----
+- Every target starts `pending` and is not scannable until a different
+  `admin` or `security_lead` approves it with an expiry.
+- Changing the target value, kind, or exclusions cancels the approval.
+- Active exclusions and expired approvals block scannability.
+- Workspace isolation is enforced in the storage layer; cross-workspace
+  target access returns `404`.
+- No scanner execution exists yet, so there is no path to bypass scope.
+- Secrets come from environment variables only and are never serialized.
+- See [`docs/SECURITY.md`](docs/SECURITY.md) and
+  [`docs/SCOPE-POLICY.md`](docs/SCOPE-POLICY.md).
+
+## Documentation
+
+- [`docs/ASSESSMENT.md`](docs/ASSESSMENT.md) — repository inspection,
+  environment, gap analysis, roadmap, approvals
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — backend module design
+- [`docs/API.md`](docs/API.md) — implemented endpoints and examples
+- [`docs/SECURITY.md`](docs/SECURITY.md) — controls and limitations
+- [`docs/SCOPE-POLICY.md`](docs/SCOPE-POLICY.md) — target and scope rules
+- [`docs/TESTING.md`](docs/TESTING.md) — test commands and live evidence
+
+## Roadmap (not yet implemented)
+
+1. Nmap adapter with typed argv, allowlist enforcement, XML parsing,
+   timeouts, and cancellation.
+2. OWASP ZAP adapter (passive baseline first; active scans need separate
+   approval; headless and on-demand due to the 2.9 GiB RAM limit).
+3. API assessment, finding validation, CVSS v4, rule-based AI fallback,
+   Neo4j attack graph (deferred/external), reporting, and the 18-page React
+   dashboard.
+4. Full documentation set and per-phase live test evidence.
 
 ## License
 
-MIT License - See LICENSE file for details
-
----
-
-## Contributing
-
-Contributions are welcome! Please read our contributing guidelines before submitting pull requests.
-
----
-
-## Acknowledgments
-
-- OWASP Foundation for security guidelines
-- Open-source security tools used in this platform
-- College advisors and reviewers
+The legacy repository README declared MIT, but no `LICENSE` file is present in
+the repository yet.
