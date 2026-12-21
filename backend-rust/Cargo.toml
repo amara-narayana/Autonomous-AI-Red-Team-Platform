@@ -1,0 +1,57 @@
+[package]
+name = "redteam-backend"
+version = "0.1.0"
+edition = "2021"
+description = "Autonomous AI Red Team Platform - Rust API (Milestone 1: authenticated API, target/scope management)"
+license = "MIT"
+rust-version = "1.75"
+
+# Deliberately a single crate with modules (see src/layout in docs/ARCHITECTURE.md).
+# No workspace of micro-crates: this keeps compile weight manageable on the
+# 2 vCPU / ~2.9 GiB Kali VM and keeps module boundaries testable in-process.
+
+[dependencies]
+# HTTP / async runtime
+axum = { version = "0.8", features = ["json", "http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util", "process"] }
+tower-http = { version = "0.6", features = ["cors"] }
+
+# Serialisation / validation helpers (domain validation lives in src/scope.rs)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Database (PostgreSQL via SQLx, runtime queries: no database needed at compile time)
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-none", "uuid", "chrono", "migrate", "macros"] }
+async-trait = "0.1"
+
+# Auth: Argon2id password hashing, HS256 tokens (HMAC/SHA-2 implemented on
+# established primitives in src/auth.rs; alg is pinned, never negotiated).
+argon2 = "0.5"
+rand = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+
+# Identifiers, time, CIDR utilities
+uuid = { version = "1", features = ["serde", "v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+ipnet = "2"
+roxmltree = "0.20"
+
+# CLI, errors, logging
+clap = { version = "4", features = ["derive", "cargo"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+# Lower peak memory / link cost on the resource-constrained VM.
+debug = 0
+
+[profile.release]
+debug = 0
+lto = "thin"
